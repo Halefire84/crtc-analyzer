@@ -1,0 +1,307 @@
+// CRTC Analyzer v0.1 — photo → honest price range, never a hallucinated number.
+//
+// Pipeline: verify input → rate-limit → vision model identifies ONLY (no price field)
+// → eBay Browse (only when credentials are set) → deterministic range from live
+// asking prices → range-only output, honestly labeled.
+//
+// Model output schema (model may NOT return any price):
+//   { category, attribution_guess, material[], condition, confidence, next_shots[], notes }
+//
+// Result schema returned to caller:
+//   { ok, item:{...}, result: {
+//       kind: "asking_price_range" | "identification_only",
+//       low, high,            // only when comps exist; asking prices, not sold
+//       comps: { count, median, iqr_low, iqr_high, source_urls[], oldest_iso, newest_iso },
+//       confidence,
+//       professional_appraisal_recommended,
+//       label: "Estimate from currently listed items. Not a sold-price check. Not an appraisal.",
+//   } }
+
+const MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const LABEL =
+  "Estimate from currently listed items. Not a sold-price check. Not an appraisal or guarantee.";
+
+// ---------- prompts ----------
+
+const SYSTEM = `You are an identification engine for resellers. Look at the photo and return ONE JSON
+object. You are NOT allowed to output any price, value, worth, cost, dollar amount, or estimate.
+Identify only. Fields:
+{
+  "category": "short noun phrase, e.g. 'mid-century teak sideboard'",
+  "attribution_guess": "maker/brand/pattern guess or empty string; prefix with 'uncertain:' if unsure",
+  "material": ["list of visible materials, e.g. teak, brass, stoneware; empty list if unsure"],
+  "condition": "one of: excellent|good|fair|poor|unknown; plus a short note in 'condition_note'",
+  "condition_note": "what you see: scratches, wear, repairs, missing pieces, label/stamp visible, etc.",
+  "confidence": "number 0..1, how sure the identification is",
+  "next_shots": ["up to 3 specific photos that would improve identification, e.g. 'underside for maker mark'"],
+  "notes": "one sentence, no prices, no valuation"
+}
+If the photo is not a resellable item, set category="not_an_item" and confidence accordingly.
+Return JSON only. No prose. No price. No markdown.`;
+
+// ---------- utilities ----------
+
+function bad(status, msg) {
+  return new Response(JSON.stringify({ ok: false, error: msg }), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function ok(body) {
+  return new Response(JSON.stringify({ ok: true, ...body }), {
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function stripPrices(obj) {
+  if (obj == null || typeof obj !== "object") return obj;
+  const BANNED = /price|value|worth|cost|dollar|usd|amount|estimate|fee|sold/i;
+  if (Array.isArray(obj)) return obj.map(stripPrices);
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (BANNED.test(k)) continue; // drop any price-ish field the model tried to add
+    out[k] = stripPrices(v);
+  }
+  return out;
+}
+
+function extractJson(text) {
+  if (!text) return null;
+  let t = String(text).trim();
+  // remove markdown fences
+  t = t.replace(/^```(json)?/i, "").replace(/```$/, "").trim();
+  // find first complete JSON object; tolerate leading prose
+  let start = -1;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] !== "{") continue;
+    if (start < 0) start = i;
+  }
+  // simpler: take first { .. last } span that parses; scan progressively
+  const first = t.indexOf("{");
+  if (first < 0) return null;
+  for (let end = t.length; end > first + 1; end--) {
+    if (t[end - 1] !== "}") continue;
+    try { return JSON.parse(t.slice(first, end)); } catch { /* keep shrinking */ }
+  }
+  // last-resort: first { to last } span
+  const last = t.lastIndexOf("}");
+  if (last <= first) return null;
+  try { return JSON.parse(t.slice(first, last + 1)); } catch { return null; }
+}
+
+function clampConfidence(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+// ---------- rate limiting (in-memory per isolate; replace with KV for durability) ----------
+
+const buckets = new Map(); // key -> { day, count }
+const DAILY_PER_DEVICE = Number(globalThis.process?.env?.ANALYZER_DAILY_LIMIT || 20);
+
+function rateLimit(env, key, limit = DAILY_PER_DEVICE) {
+  const cap = Number(env.ANALYZER_DAILY_LIMIT || limit);
+  const day = new Date().toISOString().slice(0, 10);
+  const b = buckets.get(key);
+  if (!b || b.day !== day) {
+    buckets.set(key, { day, count: 1 });
+    return true;
+  }
+  if (b.count >= cap) return false;
+  b.count += 1;
+  return true;
+}
+
+// ---------- eBay Browse comps (optional; requires credentials) ----------
+
+async function ebayToken(env) {
+  const id = env.EBAY_CLIENT_ID, sec = env.EBAY_CLIENT_SECRET;
+  if (!id || !sec) return null;
+  const auth = btoa(`${id}:${sec}`);
+  const body = new URLSearchParams({
+    grant_type: "client_credentials",
+    scope: "https://api.ebay.com/oauth/api_scope",
+  });
+  const r = await fetch("https://api.ebay.com/identity/v1/oauth2/token", {
+    method: "POST",
+    headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
+    body: body,
+  });
+  if (!r.ok) return null;
+  const j = await r.json();
+  return j.access_token || null;
+}
+
+function median(xs) {
+  if (!xs.length) return null;
+  const a = [...xs].sort((x, y) => x - y);
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+
+function quantile(xs, q) {
+  if (!xs.length) return null;
+  const a = [...xs].sort((x, y) => x - y);
+  const pos = (a.length - 1) * q;
+  const lo = Math.floor(pos), hi = Math.ceil(pos);
+  return a[lo] + (a[hi] - a[lo]) * (pos - lo);
+}
+
+async function ebayComps(env, query) {
+  const token = await ebayToken(env);
+  if (!token || !query) return null;
+  const url = new URL("https://api.ebay.com/buy/browse/v1/item_summary/search");
+  url.searchParams.set("q", query);
+  url.searchParams.set("limit", "50");
+  url.searchParams.set("filter", "deliveryCountry:US");
+  const r = await fetch(url, { headers: { Authorization: `Bearer ${token}`, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US" } });
+  if (!r.ok) return null;
+  const j = await r.json();
+  const items = (j.itemSummaries || [])
+    .map((it) => ({
+      price: Number(it.price?.value),
+      url: it.itemWebUrl || "",
+      title: it.title || "",
+    }))
+    .filter((x) => Number.isFinite(x.price) && x.price > 0);
+  if (items.length < 3) return { count: items.length, too_few: true };
+  const prices = items.map((x) => x.price);
+  const p25 = quantile(prices, 0.25), p75 = quantile(prices, 0.75), med = median(prices);
+  // trim extreme outliers outside 3xIQR to reduce junk-listing noise, keep honest raw too
+  const iqr = p75 - p25;
+  const filtered = prices.filter((p) => p >= Math.max(0, p25 - iqr) && p <= p75 + iqr * 3);
+  const fPrices = filtered.length >= 3 ? filtered : prices;
+  return {
+    count: fPrices.length,
+    median: median(fPrices),
+    iqr_low: quantile(fPrices, 0.25),
+    iqr_high: quantile(fPrices, 0.75),
+    source_urls: items.slice(0, 5).map((x) => x.url).filter(Boolean),
+    raw_count: items.length,
+  };
+}
+
+// ---------- value escalation: detect precious/high-value, recommend appraisal ----------
+
+const HIGH_VALUE_HINTS =
+  /gold|silver|platinum|diamond|jewel|karat|carat|hallmark|sterling|antique|rare|signed|provenance|art|first edition|collectible coin|medal|fine wine/i;
+
+function needsAppraisal(item) {
+  const text = `${item.category || ""} ${item.attribution_guess || ""} ${(item.material || []).join(" ")} ${item.condition_note || ""}`;
+  return HIGH_VALUE_HINTS.test(text) || clampConfidence(item.confidence) < 0.35;
+}
+
+// ---------- main ----------
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+
+    if (url.pathname === "/healthz" || url.pathname === "/") {
+      return ok({ service: "crtc-analyzer", model: env.ANALYZER_MODEL || MODEL, ebay_comps: !!(env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET) });
+    }
+
+    if (url.pathname === "/register" && req.method === "POST") {
+      const id = crypto.randomUUID();
+      return ok({ device_token: id });
+    }
+
+    if (url.pathname !== "/analyze" || req.method !== "POST") return bad(404, "not found");
+
+    let body;
+    try { body = await req.json(); } catch { return bad(400, "JSON body required"); }
+    const image_b64 = body.image_b64 || body.image || body.photo;
+    if (typeof image_b64 !== "string" || !image_b64) return bad(400, "image_b64 required");
+    if (image_b64.length > MAX_IMAGE_BYTES * 1.4) return bad(413, "image too large; downscale to <=4MB");
+
+    let bytes;
+    try {
+      const bin = atob(image_b64.replace(/^data:[^,]+,/, ""));
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch {
+      return bad(400, "invalid base64 image");
+    }
+    if (bytes.length > MAX_IMAGE_BYTES) return bad(413, "image too large");
+    if (bytes.length < 256) return bad(400, "image too small");
+
+    const device = body.device_id || req.headers.get("x-device-id") || req.headers.get("cf-connecting-ip") || "anon";
+    if (!rateLimit(env, String(device))) return bad(429, "daily scan limit reached");
+
+    let raw;
+    try {
+      raw = await env.AI.run(env.ANALYZER_MODEL || MODEL, {
+        image: [...bytes],
+        prompt: SYSTEM,
+        max_tokens: 700,
+      });
+    } catch (e) {
+      return bad(502, `model error: ${String(e).slice(0, 200)}`);
+    }
+
+    const model_text = raw?.response ?? raw?.choices?.[0]?.message?.content ?? raw?.description ?? raw?.result ?? "";
+    const parsed = extractJson(typeof model_text === "string" ? model_text : JSON.stringify(model_text)) || {};
+    const item = {
+      category: String(parsed.category || "").slice(0, 120),
+      attribution_guess: String(parsed.attribution_guess || "").slice(0, 120),
+      material: Array.isArray(parsed.material) ? parsed.material.map((m) => String(m).slice(0, 40)).slice(0, 8) : [],
+      condition: String(parsed.condition || "unknown").slice(0, 30),
+      condition_note: String(parsed.condition_note || "").slice(0, 300),
+      confidence: clampConfidence(parsed.confidence),
+      next_shots: Array.isArray(parsed.next_shots) ? parsed.next_shots.map((n) => String(n).slice(0, 120)).slice(0, 3) : [],
+      notes: String(parsed.notes || "").slice(0, 300),
+    };
+    // safety net: nothing price-like survives
+    const safeItem = stripPrices(item);
+
+    const appraisal = needsAppraisal(item);
+    const query = [item.attribution_guess, item.category].filter(Boolean).join(" ").replace(/uncertain:\s*/i, "").slice(0, 100);
+
+    let comps = null;
+    if (item.category && item.category !== "not_an_item" && clampConfidence(item.confidence) >= 0.35) {
+      try { comps = await ebayComps(env, query); } catch { comps = null; }
+    }
+
+    // deterministic range: middle 50% of currently-listed asking prices, labelled asking not sold.
+    let result;
+    if (comps && comps.median && comps.iqr_low != null && comps.iqr_high != null && !comps.too_few) {
+      // range-only; use IQR bounds widened slightly; never a single point
+      let low = Math.max(0, Math.min(comps.iqr_low, comps.median * 0.7));
+      let high = Math.max(comps.iqr_high, comps.median * 1.3);
+      result = {
+        kind: "asking_price_range",
+        low: Math.round(low * 100) / 100,
+        high: Math.round(high * 100) / 100,
+        comps: {
+          count: comps.count,
+          median: comps.median,
+          iqr_low: comps.iqr_low,
+          iqr_high: comps.iqr_high,
+          source_urls: comps.source_urls || [],
+        },
+        confidence: Math.round(clampConfidence(item.confidence) * 100) / 100,
+        professional_appraisal_recommended: appraisal,
+        label: LABEL,
+      };
+    } else {
+      result = {
+        kind: "identification_only",
+        reason: !(env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET)
+          ? "comps not connected"
+          : comps?.too_few
+            ? "not enough comparable listings"
+            : clampConfidence(item.confidence) < 0.35
+              ? "identification not confident enough for pricing"
+              : "no usable comps found",
+        confidence: Math.round(clampConfidence(item.confidence) * 100) / 100,
+        professional_appraisal_recommended: appraisal,
+        label: LABEL,
+      };
+    }
+
+    return ok({ item: safeItem, result });
+  },
+};

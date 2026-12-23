@@ -150,24 +150,59 @@ function quantile(xs, q) {
   return a[lo] + (a[hi] - a[lo]) * (pos - lo);
 }
 
-async function ebayComps(env, query) {
+async function ebayComps(env, query, fallbackQuery) {
   const token = await ebayToken(env);
-  if (!token || !query) return null;
-  const url = new URL("https://api.ebay.com/buy/browse/v1/item_summary/search");
-  url.searchParams.set("q", query);
-  url.searchParams.set("limit", "50");
-  url.searchParams.set("filter", "deliveryCountry:US");
-  const r = await fetch(url, { headers: { Authorization: `Bearer ${token}`, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US" } });
-  if (!r.ok) return null;
-  const j = await r.json();
-  const items = (j.itemSummaries || [])
-    .map((it) => ({
-      price: Number(it.price?.value),
-      url: it.itemWebUrl || "",
-      title: it.title || "",
-    }))
-    .filter((x) => Number.isFinite(x.price) && x.price > 0);
-  if (items.length < 3) return { count: items.length, too_few: true };
+  if (!token) return null;
+
+  // Try primary query first
+  let items = [];
+  let usedFallback = false;
+  if (query) {
+    const url = new URL("https://api.ebay.com/buy/browse/v1/item_summary/search");
+    url.searchParams.set("q", query);
+    url.searchParams.set("limit", "50");
+    url.searchParams.set("filter", "deliveryCountry:US");
+    const r = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US" },
+    });
+    if (r.ok) {
+      const j = await r.json();
+      items = (j.itemSummaries || [])
+        .map((it) => ({
+          price: Number(it.price?.value),
+          url: it.itemWebUrl || "",
+          title: it.title || "",
+        }))
+        .filter((x) => Number.isFinite(x.price) && x.price > 0);
+    }
+  }
+
+  // Fallback: broader query when primary returns too few results
+  if (items.length < 3 && fallbackQuery) {
+    const url = new URL("https://api.ebay.com/buy/browse/v1/item_summary/search");
+    url.searchParams.set("q", fallbackQuery);
+    url.searchParams.set("limit", "50");
+    url.searchParams.set("filter", "deliveryCountry:US");
+    const r = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, "X-EBAY-C-MARKETPLACE-ID": "EBAY_US" },
+    });
+    if (r.ok) {
+      const j = await r.json();
+      const fallbackItems = (j.itemSummaries || [])
+        .map((it) => ({
+          price: Number(it.price?.value),
+          url: it.itemWebUrl || "",
+          title: it.title || "",
+        }))
+        .filter((x) => Number.isFinite(x.price) && x.price > 0);
+      if (fallbackItems.length > items.length) {
+        items = fallbackItems;
+        usedFallback = true;
+      }
+    }
+  }
+
+  if (items.length < 3) return { count: items.length, too_few: true, used_fallback: usedFallback };
   const prices = items.map((x) => x.price);
   const p25 = quantile(prices, 0.25), p75 = quantile(prices, 0.75), med = median(prices);
   // trim extreme outliers outside 3xIQR to reduce junk-listing noise, keep honest raw too
@@ -181,6 +216,7 @@ async function ebayComps(env, query) {
     iqr_high: quantile(fPrices, 0.75),
     source_urls: items.slice(0, 5).map((x) => x.url).filter(Boolean),
     raw_count: items.length,
+    used_fallback,
   };
 }
 
@@ -258,14 +294,31 @@ export default {
     const safeItem = stripPrices(item);
 
     const appraisal = needsAppraisal(item);
-    const query = [item.attribution_guess, item.category].filter(Boolean).join(" ").replace(/uncertain:\s*/i, "").slice(0, 100);
+
+    // Build primary query (specific) and fallback query (broad category only)
+    const primaryParts = [item.attribution_guess, item.category].filter(Boolean);
+    const primaryQuery = primaryParts.join(" ").replace(/uncertain:\s*/i, "").slice(0, 100);
+
+    // Fallback: use category + material for broader search
+    const fallbackParts = [item.category];
+    if (item.material && item.material.length > 0) {
+      fallbackParts.push(item.material[0]);
+    }
+    const fallbackQuery = fallbackParts.join(" ").slice(0, 100);
 
     let comps = null;
-    if (item.category && item.category !== "not_an_item" && clampConfidence(item.confidence) >= 0.35) {
-      try { comps = await ebayComps(env, query); } catch { comps = null; }
+    if (item.category && item.category !== "not_an_item") {
+      try { comps = await ebayComps(env, primaryQuery, fallbackQuery); } catch { comps = null; }
     }
 
-    // deterministic range: middle 50% of currently-listed asking prices, labelled asking not sold.
+    // Sanity check: if primary query returned 0 results, flag low confidence
+    let confidence = clampConfidence(item.confidence);
+    if (comps && comps.raw_count === 0 && comps.used_fallback === false) {
+      // Model identified something eBay knows nothing about — reduce confidence
+      confidence = Math.min(confidence, 0.25);
+    }
+
+    // Deterministic range: middle 50% of currently-listed asking prices, labelled asking not sold.
     let result;
     if (comps && comps.median && comps.iqr_low != null && comps.iqr_high != null && !comps.too_few) {
       // range-only; use IQR bounds widened slightly; never a single point
@@ -281,22 +334,36 @@ export default {
           iqr_low: comps.iqr_low,
           iqr_high: comps.iqr_high,
           source_urls: comps.source_urls || [],
+          used_fallback: comps.used_fallback,
         },
-        confidence: Math.round(clampConfidence(item.confidence) * 100) / 100,
+        confidence: Math.round(confidence * 100) / 100,
         professional_appraisal_recommended: appraisal,
         label: LABEL,
       };
     } else {
+      // Always include comps metadata so callers can see what was attempted
+      const compsMeta = comps
+        ? {
+            attempted: true,
+            primary_query: primaryQuery,
+            fallback_query: fallbackQuery,
+            primary_results: comps.raw_count || 0,
+            fallback_results: comps.used_fallback ? (comps.count || 0) : 0,
+            used_fallback: comps.used_fallback,
+            too_few: comps.too_few,
+          }
+        : { attempted: false, reason: "eBay credentials not configured" };
       result = {
         kind: "identification_only",
         reason: !(env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET)
           ? "comps not connected"
           : comps?.too_few
             ? "not enough comparable listings"
-            : clampConfidence(item.confidence) < 0.35
+            : confidence < 0.35
               ? "identification not confident enough for pricing"
               : "no usable comps found",
-        confidence: Math.round(clampConfidence(item.confidence) * 100) / 100,
+        comps: compsMeta,
+        confidence: Math.round(confidence * 100) / 100,
         professional_appraisal_recommended: appraisal,
         label: LABEL,
       };

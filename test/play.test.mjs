@@ -21,6 +21,7 @@ function d1(db) {
 function setup() {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/001_quota.sql", import.meta.url), "utf8"));
+  db.exec("CREATE TABLE users (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('u'), ('first'), ('second'), ('a'), ('b')");
   const google = { sku: "appraze_pro_monthly", state: "SUBSCRIPTION_STATE_ACTIVE", expiry: "2027-01-23T00:00:00Z", voided: [], status: 200, asked: [] };
   const fetcher = async (url, init) => {
     google.asked.push(url);
@@ -30,12 +31,12 @@ function setup() {
       return Response.json({ access_token: "at" });
     }
     if (url.includes("voidedpurchases")) return Response.json({ voidedPurchases: google.voided.map((purchaseToken) => ({ purchaseToken })) });
-    return Response.json({ subscriptionState: google.state, lineItems: [{ productId: google.sku, expiryTime: google.expiry }] }, { status: google.status });
+    return Response.json({ linkedPurchaseToken: google.linked, subscriptionState: google.state, lineItems: [{ productId: google.sku, expiryTime: google.expiry }] }, { status: google.status });
   };
   const env = { DB: d1(db), PLAY_SERVICE_ACCOUNT: SECRET };
   const verify = (user = "u", sku = "appraze_pro_monthly", token = TOKEN) => verifyPlay(env, user, sku, token, NOW, fetcher);
   const rows = () => db.prepare("SELECT COUNT(*) n FROM entitlements").get().n;
-  return { env, google, verify, rows, plan: (user = "u") => planFor(env.DB, user, NOW) };
+  return { env, db, google, verify, rows, plan: (user = "u") => planFor(env.DB, user, NOW) };
 }
 const refused = (status) => (e) => e.status === status;
 
@@ -101,4 +102,29 @@ test("two accounts presenting one purchase at once: only one gets it", async () 
   const both = await Promise.allSettled([s.verify("a"), s.verify("b")]);
   assert.equal(both.filter((r) => r.status === "fulfilled").length, 1);
   assert.equal(s.rows(), 1);
+});
+test("a downgrade replaces the old purchase at once", async () => {
+  const s = setup();
+  await s.verify();
+  Object.assign(s.google, { sku: "appraze_starter_monthly", linked: TOKEN });
+  await s.verify("u", "appraze_starter_monthly", "purchase-token-0002");
+  assert.equal(await s.plan(), "starter");
+});
+test("after an account is deleted the buyer can restore on a new one", async () => {
+  const s = setup();
+  await s.verify("first");
+  s.db.exec("DELETE FROM users WHERE id = 'first'");
+  assert.equal((await s.verify("second")).plan, "pro");
+  assert.equal(await s.plan("second"), "pro");
+  assert.equal(s.rows(), 1);
+});
+test("a renewal moves the expiry; an expired purchase stays with its account", async () => {
+  const s = setup();
+  const first = (await s.verify("first")).expiresAt;
+  s.google.expiry = "2027-02-23T00:00:00Z";
+  assert.ok((await s.verify("first")).expiresAt > first);
+  s.google.state = "SUBSCRIPTION_STATE_EXPIRED";
+  await assert.rejects(s.verify("first"), refused(402));
+  s.google.state = "SUBSCRIPTION_STATE_ACTIVE";
+  await assert.rejects(s.verify("second"), refused(409));
 });

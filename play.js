@@ -53,7 +53,7 @@ export async function verifyPlay(env, userId, sku, token, now, fetcher = fetch) 
   if (!Object.hasOwn(SKUS, sku) || typeof token !== "string" || !TOKEN.test(token)) throw new PlayError(400, "bad purchase");
   if (!env.PLAY_SERVICE_ACCOUNT) throw new PlayError(503, "purchase verification is not configured");
   const ref = await sha256Hex("play:" + token);
-  const owner = await env.DB.prepare("SELECT user_id FROM entitlements WHERE purchase_ref = ?1").bind(ref).first();
+  const owner = await env.DB.prepare("SELECT user_id FROM entitlements WHERE purchase_ref = ?1 AND user_id IN (SELECT id FROM users)").bind(ref).first();
   if (owner && owner.user_id !== userId) throw new PlayError(409, "this purchase belongs to another account");
 
   const bearer = await accessToken(env.PLAY_SERVICE_ACCOUNT, fetcher, now);
@@ -75,10 +75,17 @@ export async function verifyPlay(env, userId, sku, token, now, fetcher = fetch) 
     await env.DB.prepare("UPDATE entitlements SET expires_at = 0 WHERE purchase_ref = ?1").bind(ref).run();
     throw new PlayError(402, "this subscription is not active");
   }
+  // An upgrade or downgrade arrives as a new token naming the one it replaces; the old one stops counting now.
+  if (bought.linkedPurchaseToken) {
+    await env.DB.prepare("UPDATE entitlements SET expires_at = 0 WHERE purchase_ref = ?1")
+      .bind(await sha256Hex("play:" + bought.linkedPurchaseToken)).run();
+  }
   // One statement, so two accounts presenting the same new purchase at once cannot both get it.
   const saved = await env.DB.prepare(
     "INSERT INTO entitlements (user_id, source, plan, expires_at, purchase_ref) VALUES (?1, 'play', ?2, ?3, ?4) " +
-    "ON CONFLICT (purchase_ref) DO UPDATE SET plan = excluded.plan, expires_at = excluded.expires_at WHERE entitlements.user_id = excluded.user_id",
+    "ON CONFLICT (purchase_ref) DO UPDATE SET user_id = excluded.user_id, plan = excluded.plan, expires_at = excluded.expires_at " +
+    // A deleted account releases its purchase, so the buyer can restore it on a new one.
+    "WHERE entitlements.user_id = excluded.user_id OR entitlements.user_id NOT IN (SELECT id FROM users)",
   ).bind(userId, SKUS[sku], expiresAt, ref).run();
   if (saved.meta.changes !== 1) throw new PlayError(409, "this purchase belongs to another account");
   // Cancelled means paid up to expiresAt and not renewing; an expired or refunded purchase is refused above.

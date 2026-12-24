@@ -232,6 +232,8 @@ function needsAppraisal(item) {
 
 // ---------- main ----------
 
+import { LIMITS, sha256Hex, userFor, planFor, reserve, commit, release } from "./quota.js";
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -264,8 +266,27 @@ export default {
     if (bytes.length > MAX_IMAGE_BYTES) return bad(413, "image too large");
     if (bytes.length < 256) return bad(400, "image too small");
 
-    const device = body.device_id || req.headers.get("x-device-id") || req.headers.get("cf-connecting-ip") || "anon";
-    if (!rateLimit(env, String(device))) return bad(429, "daily scan limit reached");
+    // Signed-in requests are metered in the database. Without sign-in, installed apps keep working under a
+    // per-address cap until REQUIRE_AUTH is switched on. The address comes from Cloudflare, never the caller.
+    const now = Date.now();
+    const auth = req.headers.get("authorization");
+    let user = null;
+    if (env.DB && auth) {
+      user = await userFor(env.DB, auth, now);
+      if (!user) return bad(401, "signed_out");
+    }
+    if (!user && env.REQUIRE_AUTH === "1") return bad(401, "sign in to use the photo analyzer");
+    const who = user ? "user:" + user : req.headers.get("cf-connecting-ip") || "anon";
+    if (!rateLimit(env, who, user ? 100 : undefined)) return bad(429, "daily scan limit reached");
+
+    let key = null, held = false;
+    if (user) {
+      key = await sha256Hex(bytes);
+      const state = await reserve(env.DB, user, key, LIMITS[await planFor(env.DB, user, now)], now);
+      if (state === "full") return bad(402, "monthly AI photo checks used up");
+      if (state === "busy") return bad(409, "this photo is already being analyzed");
+      held = state === "held";
+    }
 
     let raw;
     try {
@@ -275,6 +296,7 @@ export default {
         max_tokens: 700,
       });
     } catch (e) {
+      if (held) await release(env.DB, user, key, now);
       return bad(502, `model error: ${String(e).slice(0, 200)}`);
     }
 
@@ -369,6 +391,11 @@ export default {
       };
     }
 
+    // Only an answer that names an item uses up the check.
+    if (held) {
+      if (item.category && item.category !== "not_an_item") await commit(env.DB, user, key, now);
+      else await release(env.DB, user, key, now);
+    }
     return ok({ item: safeItem, result });
   },
 };

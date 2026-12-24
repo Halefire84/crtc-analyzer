@@ -235,7 +235,7 @@ function needsAppraisal(item) {
 
 import { LIMITS, sha256Hex, userFor, planFor, reserve, commit, release, identified, allowance } from "./quota.js";
 
-import { verifyPlay, PlayError } from "./play.js";
+import { verifyPlay, purchaseSession, PlayError } from "./play.js";
 
 export default {
   async fetch(req, env) {
@@ -250,17 +250,19 @@ export default {
       return ok({ device_token: id });
     }
 
-    // A signed-in customer presents a Play purchase; Google decides what it is worth.
+    // A customer presents a Play purchase, with or without an account; Google decides what it is worth.
     if (url.pathname === "/entitlements/play" && req.method === "POST") {
       if (!env.DB) return bad(503, "accounts are unavailable");
       const now = Date.now();
       try {
-        const user = await userFor(env.DB, req.headers.get("authorization"), now);
-        if (!user) return bad(401, "signed_out");
-        if (!rateLimit(env, "verify:" + user, 30)) return bad(429, "too many purchase checks today");
+        const auth = req.headers.get("authorization");
+        const user = auth ? await userFor(env.DB, auth, now) : null;
+        if (auth && !user) return bad(401, "signed_out");
+        if (!rateLimit(env, "verify:" + (user || req.headers.get("cf-connecting-ip") || "unknown"), 30)) return bad(429, "too many purchase checks today");
         const { sku, token } = await req.json().catch(() => ({}));
-        const bought = await verifyPlay(env, user, sku, token, now);
-        return ok({ ...bought, allowance: await allowance(env.DB, user, now) });
+        const { userId, ...bought } = await verifyPlay(env, user, sku, token, now);
+        const session = user ? undefined : await purchaseSession(env.DB, userId, bought.expiresAt, now);
+        return ok({ ...bought, session, allowance: await allowance(env.DB, userId, now) });
       } catch (e) {
         return e instanceof PlayError ? bad(e.status, e.message) : bad(503, "purchase check failed; try again");
       }

@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, createVerify } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
-import { verifyPlay } from "../play.js";
-import { planFor } from "../quota.js";
+import { verifyPlay, purchaseSession } from "../play.js";
+import { planFor, userFor } from "../quota.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
 const SECRET = JSON.stringify({ client_email: "test@example.invalid", private_key: privateKey });
@@ -21,7 +21,9 @@ function d1(db) {
 function setup() {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("../migrations/001_quota.sql", import.meta.url), "utf8"));
-  db.exec("CREATE TABLE users (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('u'), ('first'), ('second'), ('a'), ('b')");
+  db.exec("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);" +
+    "CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);" +
+    "INSERT INTO users SELECT column1, column1, 0 FROM (VALUES ('u'), ('first'), ('second'), ('a'), ('b'))");
   const google = { sku: "appraze_pro_monthly", state: "SUBSCRIPTION_STATE_ACTIVE", expiry: "2027-01-23T00:00:00Z", voided: [], status: 200, asked: [] };
   const fetcher = async (url, init) => {
     google.asked.push(url);
@@ -127,4 +129,33 @@ test("a renewal moves the expiry; an expired purchase stays with its account", a
   await assert.rejects(s.verify("first"), refused(402));
   s.google.state = "SUBSCRIPTION_STATE_ACTIVE";
   await assert.rejects(s.verify("second"), refused(409));
+});
+test("a buyer without an account is known by the purchase, and keeps that identity on restore and upgrade", async () => {
+  const s = setup();
+  const first = await s.verify(null);
+  assert.match(first.userId, /^play-/);
+  assert.equal((await s.verify(null)).userId, first.userId);
+  Object.assign(s.google, { sku: "appraze_business_monthly", linked: TOKEN });
+  assert.equal((await s.verify(null, "appraze_business_monthly", "purchase-token-0002")).userId, first.userId);
+  assert.equal(await s.plan(first.userId), "business");
+});
+test("a token alone never opens a real account's purchase", async () => {
+  const s = setup();
+  await s.verify("first");
+  await assert.rejects(s.verify(null), refused(409));
+});
+test("an inactive purchase creates no identity", async () => {
+  const s = setup();
+  s.google.state = "SUBSCRIPTION_STATE_EXPIRED";
+  await assert.rejects(s.verify(null), refused(402));
+  assert.equal(s.db.prepare("SELECT COUNT(*) n FROM users WHERE id LIKE 'play-%'").get().n, 0);
+});
+test("purchase sessions work, are capped, and end with the purchase", async () => {
+  const s = setup();
+  const { userId, expiresAt } = await s.verify(null);
+  const tokens = [];
+  for (let i = 0; i < 5; i++) tokens.push(await purchaseSession(s.env.DB, userId, expiresAt, NOW + i));
+  assert.equal(await userFor(s.env.DB, "Bearer " + tokens[4], NOW + 10), userId);
+  assert.equal(await userFor(s.env.DB, "Bearer " + tokens[0], NOW + 10), null);
+  assert.equal(await userFor(s.env.DB, "Bearer " + tokens[4], expiresAt + 1), null);
 });

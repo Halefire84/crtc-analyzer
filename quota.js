@@ -1,5 +1,5 @@
 // Server-side allowance for AI photo checks. Sessions come from the Appraze API's `sessions` table
-// (64-hex bearer token, stored as SHA-256, expiry in milliseconds). See schema.sql.
+// (64-hex bearer token, stored as SHA-256, expiry in milliseconds). See migrations/.
 
 export const LIMITS = { free: 5, starter: 50, pro: 250, business: 1000 };
 const HOLD_MS = 2 * 60 * 1000; // a reservation older than this belongs to a request that died

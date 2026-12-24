@@ -239,7 +239,7 @@ export default {
     const url = new URL(req.url);
 
     if (url.pathname === "/healthz" || url.pathname === "/") {
-      return ok({ service: "crtc-analyzer", model: env.ANALYZER_MODEL || MODEL, ebay_comps: !!(env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET) });
+      return ok({ service: "crtc-analyzer", model: env.ANALYZER_MODEL || MODEL, ebay_comps: !!(env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET), auth_mode: env.AUTH_MODE === "transition" ? "transition" : "required", database: !!env.DB });
     }
 
     if (url.pathname === "/register" && req.method === "POST") {
@@ -266,26 +266,30 @@ export default {
     if (bytes.length > MAX_IMAGE_BYTES) return bad(413, "image too large");
     if (bytes.length < 256) return bad(400, "image too small");
 
-    // Signed-in requests are metered in the database. Without sign-in, installed apps keep working under a
-    // per-address cap until REQUIRE_AUTH is switched on. The address comes from Cloudflare, never the caller.
+    // AI requests fail closed: unless AUTH_MODE is explicitly "transition", a signed-in user and a working
+    // database are required. "transition" keeps installed apps (no sign-in yet) working under a per-address cap.
+    // The address comes from Cloudflare, never from the caller.
     const now = Date.now();
+    const transition = env.AUTH_MODE === "transition";
     const auth = req.headers.get("authorization");
-    let user = null;
-    if (env.DB && auth) {
-      user = await userFor(env.DB, auth, now);
+    if (!auth && !transition) return bad(401, "sign in to use the photo analyzer");
+    let user = null, key = null, held = false;
+    if (auth) {
+      if (!env.DB) return bad(503, "accounts are unavailable; no check was used");
+      try { user = await userFor(env.DB, auth, now); } catch { return bad(503, "accounts are unavailable; no check was used"); }
       if (!user) return bad(401, "signed_out");
     }
-    if (!user && env.REQUIRE_AUTH === "1") return bad(401, "sign in to use the photo analyzer");
     const who = user ? "user:" + user : req.headers.get("cf-connecting-ip") || "anon";
     if (!rateLimit(env, who, user ? 100 : undefined)) return bad(429, "daily scan limit reached");
 
-    let key = null, held = false;
     if (user) {
-      key = await sha256Hex(bytes);
-      const state = await reserve(env.DB, user, key, LIMITS[await planFor(env.DB, user, now)], now);
-      if (state === "full") return bad(402, "monthly AI photo checks used up");
-      if (state === "busy") return bad(409, "this photo is already being analyzed");
-      held = state === "held";
+      try {
+        key = await sha256Hex(bytes);
+        const state = await reserve(env.DB, user, key, LIMITS[await planFor(env.DB, user, now)], now);
+        if (state === "full") return bad(402, "monthly AI photo checks used up");
+        if (state === "busy") return bad(409, "this photo is already being analyzed");
+        held = state === "held";
+      } catch { return bad(503, "accounts are unavailable; no check was used"); }
     }
 
     let raw;

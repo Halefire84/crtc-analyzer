@@ -25,7 +25,7 @@ function d1(db) {
 function open(file = ":memory:") {
   const db = new DatabaseSync(file);
   db.exec("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT, created_at INTEGER, expires_at INTEGER)");
-  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  db.exec(readFileSync(new URL("../migrations/001_quota.sql", import.meta.url), "utf8"));
   return db;
 }
 let ip = 0;
@@ -33,7 +33,7 @@ async function setup({ db = open(), user = "u" + ++ip, plan, planExpires = Date.
   const token = (await sha256Hex("t" + user + Math.random()));
   db.prepare("INSERT INTO sessions VALUES (?, ?, 0, ?)").run(await sha256Hex(token), user, Date.now() + 1e9);
   if (plan) db.prepare("INSERT OR REPLACE INTO entitlements VALUES (?, 'play', ?, ?, ?)").run(user, plan, planExpires, "ref-" + user);
-  const env = { DB: d1(db), calls: 0, category, fail };
+  const env = { DB: d1(db), AUTH_MODE: "transition", calls: 0, category, fail };
   env.AI = { run: async () => { env.calls++; if (env.fail) throw new Error("provider down"); return { response: JSON.stringify({ category: env.category, confidence: 0.8 }) }; } };
   const send = async (photo, headers = { authorization: "Bearer " + token }) => {
     const image_b64 = Buffer.from(String(photo).padEnd(400, "x")).toString("base64");
@@ -51,10 +51,10 @@ test("a wrong or expired token is refused before the model runs", async () => {
   assert.equal(await s.send(1), 401);
   assert.equal(s.env.calls, 0);
 });
-test("without sign-in: works today, refused once REQUIRE_AUTH is on", async () => {
+test("without sign-in: allowed only in the explicit transition mode", async () => {
   const s = await setup();
   assert.equal(await s.send(1, { "cf-connecting-ip": "1.1.1.1" }), 200);
-  s.env.REQUIRE_AUTH = "1";
+  delete s.env.AUTH_MODE;
   assert.equal(await s.send(1, { "cf-connecting-ip": "1.1.1.1" }), 401);
 });
 test("a caller cannot dodge the anonymous cap by changing device id", async () => {
@@ -113,4 +113,25 @@ test("a request that died does not hold a check for ever", async () => {
   assert.equal(await reserve(db, "x", "k", 1, 1_000_000), "held");
   assert.equal(await reserve(db, "x", "k2", 1, 1_000_001), "full");
   assert.equal(await reserve(db, "x", "k2", 1, 1_000_000 + 3 * 60 * 1000), "held");
+});
+test("missing or broken database refuses signed-in requests without running the model", async () => {
+  const s = await setup();
+  const good = s.env.DB;
+  delete s.env.DB;
+  assert.equal(await s.send(1), 503);
+  s.env.DB = { prepare() { throw new Error("database down"); } };
+  assert.equal(await s.send(1), 503);
+  delete s.env.AUTH_MODE;
+  assert.equal(await s.send(1, {}), 401);
+  assert.equal(s.env.calls, 0);
+  s.env.DB = good;
+  assert.equal(await s.send(1), 200);
+});
+test("the same photo from a second device on the account is not charged again", async () => {
+  const db = open();
+  const phone = await setup({ db, user: "two" });
+  const tablet = await setup({ db, user: "two" });
+  assert.equal(await phone.send(7), 200);
+  assert.equal(await tablet.send(7), 200);
+  assert.equal(phone.used(), 1);
 });

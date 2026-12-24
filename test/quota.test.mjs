@@ -5,7 +5,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import worker from "../worker.js";
-import { sha256Hex, reserve } from "../quota.js";
+import { sha256Hex, reserve, commit } from "../quota.js";
 
 // The parts of D1 the worker uses, on a real SQLite database.
 function d1(db) {
@@ -134,4 +134,12 @@ test("the same photo from a second device on the account is not charged again", 
   assert.equal(await phone.send(7), 200);
   assert.equal(await tablet.send(7), 200);
   assert.equal(phone.used(), 1);
+});
+test("the allowance starts again next calendar month", async () => {
+  const db = d1(open());
+  const dec = Date.UTC(2026, 11, 31, 23, 59), jan = Date.UTC(2027, 0, 1, 0, 1);
+  assert.equal(await reserve(db, "m", "a", 1, dec), "held");
+  await commit(db, "m", "a", dec);
+  assert.equal(await reserve(db, "m", "b", 1, dec), "full");
+  assert.equal(await reserve(db, "m", "b", 1, jan), "held");
 });

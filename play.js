@@ -75,11 +75,12 @@ export async function verifyPlay(env, userId, sku, token, now, fetcher = fetch) 
     await env.DB.prepare("UPDATE entitlements SET expires_at = 0 WHERE purchase_ref = ?1").bind(ref).run();
     throw new PlayError(402, "this subscription is not active");
   }
-  try {
-    await env.DB.prepare(
-      "INSERT INTO entitlements (user_id, source, plan, expires_at, purchase_ref) VALUES (?1, 'play', ?2, ?3, ?4) " +
-      "ON CONFLICT (user_id, source) DO UPDATE SET plan = excluded.plan, expires_at = excluded.expires_at, purchase_ref = excluded.purchase_ref",
-    ).bind(userId, SKUS[sku], expiresAt, ref).run();
-  } catch { throw new PlayError(409, "this purchase belongs to another account"); }
-  return { plan: SKUS[sku], expiresAt };
+  // One statement, so two accounts presenting the same new purchase at once cannot both get it.
+  const saved = await env.DB.prepare(
+    "INSERT INTO entitlements (user_id, source, plan, expires_at, purchase_ref) VALUES (?1, 'play', ?2, ?3, ?4) " +
+    "ON CONFLICT (purchase_ref) DO UPDATE SET plan = excluded.plan, expires_at = excluded.expires_at WHERE entitlements.user_id = excluded.user_id",
+  ).bind(userId, SKUS[sku], expiresAt, ref).run();
+  if (saved.meta.changes !== 1) throw new PlayError(409, "this purchase belongs to another account");
+  // Cancelled means paid up to expiresAt and not renewing; an expired or refunded purchase is refused above.
+  return { plan: SKUS[sku], expiresAt, renews: bought.subscriptionState !== "SUBSCRIPTION_STATE_CANCELED" };
 }

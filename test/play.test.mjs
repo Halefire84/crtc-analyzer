@@ -34,14 +34,16 @@ function setup() {
   };
   const env = { DB: d1(db), PLAY_SERVICE_ACCOUNT: SECRET };
   const verify = (user = "u", sku = "appraze_pro_monthly", token = TOKEN) => verifyPlay(env, user, sku, token, NOW, fetcher);
-  return { env, google, verify, plan: (user = "u") => planFor(env.DB, user, NOW) };
+  const rows = () => db.prepare("SELECT COUNT(*) n FROM entitlements").get().n;
+  return { env, google, verify, rows, plan: (user = "u") => planFor(env.DB, user, NOW) };
 }
 const refused = (status) => (e) => e.status === status;
 
 test("an active subscription grants the plan Google names, and restoring repeats it", async () => {
   const s = setup();
+  assert.equal((await s.verify()).renews, true);
   assert.equal((await s.verify()).plan, "pro");
-  assert.equal((await s.verify()).plan, "pro");
+  assert.equal(s.rows(), 1);
   assert.equal(await s.plan(), "pro");
 });
 test("a client cannot claim a bigger plan than it bought", async () => {
@@ -52,7 +54,8 @@ test("a client cannot claim a bigger plan than it bought", async () => {
 test("cancelled keeps access; on hold, pending and expired do not", async () => {
   const s = setup();
   s.google.state = "SUBSCRIPTION_STATE_CANCELED";
-  assert.equal((await s.verify()).plan, "pro");
+  assert.equal((await s.verify()).renews, false);
+  assert.equal(await s.plan(), "pro");
   for (const state of ["SUBSCRIPTION_STATE_ON_HOLD", "SUBSCRIPTION_STATE_PENDING", "SUBSCRIPTION_STATE_EXPIRED"]) {
     s.google.state = state;
     await assert.rejects(s.verify(), refused(402));
@@ -86,4 +89,16 @@ test("bad input and missing configuration never reach Google", async () => {
   delete s.env.PLAY_SERVICE_ACCOUNT;
   await assert.rejects(s.verify(), refused(503));
   assert.equal(s.google.asked.length, 0);
+});
+test("an earlier purchase stays with its account after a newer one", async () => {
+  const s = setup();
+  await s.verify("first");
+  await s.verify("first", "appraze_pro_monthly", "purchase-token-0002");
+  await assert.rejects(s.verify("second"), refused(409));
+});
+test("two accounts presenting one purchase at once: only one gets it", async () => {
+  const s = setup();
+  const both = await Promise.allSettled([s.verify("a"), s.verify("b")]);
+  assert.equal(both.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(s.rows(), 1);
 });

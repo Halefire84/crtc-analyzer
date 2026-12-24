@@ -26,6 +26,11 @@ export async function planFor(db, userId, now) {
   return results.reduce((best, r) => ((LIMITS[r.plan] || 0) > LIMITS[best] ? r.plan : best), "free");
 }
 
+// The model words "I could not tell" in several ways; none of them is a result worth charging for.
+const NOTHING = /^(not (an? )?item|no item.*|unknown( (item|object))?|unidentified.*|unclear.*|none|n\/?a)?$/;
+export const identified = (category) =>
+  !NOTHING.test(String(category || "").toLowerCase().replace(/[_\-\s]+/g, " ").trim().replace(/[.!]+$/, ""));
+
 export const monthOf = (now) => new Date(now).toISOString().slice(0, 7);
 
 /**
@@ -58,4 +63,12 @@ export async function commit(db, userId, key, now) {
 export async function release(db, userId, key, now) {
   await db.prepare("DELETE FROM ai_usage WHERE user_id = ?1 AND month = ?2 AND request_key = ?3 AND state = 'held'")
     .bind(userId, monthOf(now), key).run();
+}
+
+/** What the account has left this month, as the server counts it. */
+export async function allowance(db, userId, now) {
+  const limit = LIMITS[await planFor(db, userId, now)];
+  const row = await db.prepare("SELECT COUNT(*) AS n FROM ai_usage WHERE user_id = ?1 AND month = ?2")
+    .bind(userId, monthOf(now)).first();
+  return { limit, remaining: Math.max(0, limit - row.n) };
 }

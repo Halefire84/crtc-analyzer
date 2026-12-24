@@ -28,6 +28,7 @@ const SYSTEM = `You are an identification engine for resellers. Look at the phot
 object. You are NOT allowed to output any price, value, worth, cost, dollar amount, or estimate.
 Identify only. Fields:
 {
+  "identified": "true only if you can say what the item is; false if you cannot",
   "category": "short noun phrase, e.g. 'mid-century teak sideboard'",
   "attribution_guess": "maker/brand/pattern guess or empty string; prefix with 'uncertain:' if unsure",
   "material": ["list of visible materials, e.g. teak, brass, stoneware; empty list if unsure"],
@@ -232,7 +233,7 @@ function needsAppraisal(item) {
 
 // ---------- main ----------
 
-import { LIMITS, sha256Hex, userFor, planFor, reserve, commit, release } from "./quota.js";
+import { LIMITS, sha256Hex, userFor, planFor, reserve, commit, release, identified, allowance } from "./quota.js";
 
 export default {
   async fetch(req, env) {
@@ -316,6 +317,8 @@ export default {
       next_shots: Array.isArray(parsed.next_shots) ? parsed.next_shots.map((n) => String(n).slice(0, 120)).slice(0, 3) : [],
       notes: String(parsed.notes || "").slice(0, 300),
     };
+    // The server alone decides whether anything was identified: the model's own flag, then its wording.
+    const found = String(parsed.identified).toLowerCase() !== "false" && identified(item.category);
     // safety net: nothing price-like survives
     const safeItem = stripPrices(item);
 
@@ -397,9 +400,13 @@ export default {
 
     // Only an answer that names an item uses up the check.
     if (held) {
-      if (item.category && item.category !== "not_an_item") await commit(env.DB, user, key, now);
+      if (found) await commit(env.DB, user, key, now);
       else await release(env.DB, user, key, now);
     }
-    return ok({ item: safeItem, result });
+    const out = { identified: found, item: safeItem, result };
+    if (user) {
+      try { out.allowance = await allowance(env.DB, user, now); } catch { /* the answer still stands */ }
+    }
+    return ok(out);
   },
 };

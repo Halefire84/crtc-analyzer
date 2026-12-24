@@ -5,7 +5,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import worker from "../worker.js";
-import { sha256Hex, reserve, commit } from "../quota.js";
+import { sha256Hex, reserve, commit, identified } from "../quota.js";
 
 // The parts of D1 the worker uses, on a real SQLite database.
 function d1(db) {
@@ -142,4 +142,29 @@ test("the allowance starts again next calendar month", async () => {
   await commit(db, "m", "a", dec);
   assert.equal(await reserve(db, "m", "b", 1, dec), "full");
   assert.equal(await reserve(db, "m", "b", 1, jan), "held");
+});
+test("every way of saying nothing was found is free", () => {
+  for (const c of ["", "not_an_item", "not an item", "Not an item.", "unknown", "unknown object", "Unknown item", "unidentified object", "N/A"])
+    assert.equal(identified(c), false, c);
+  for (const c of ["metal frame chair with woven seat", "lamp", "unknown maker ceramic vase"])
+    assert.equal(identified(c), true, c);
+});
+test("the server states the result: model flag, malformed reply, timeout, chair, allowance", async () => {
+  const s = await setup();
+  const run = async (photo, response) => {
+    s.env.AI = { run: response === null ? async () => { throw new Error("timeout"); } : async () => ({ response }) };
+    const image_b64 = Buffer.from(String(photo).padEnd(400, "x")).toString("base64");
+    const token = "a".repeat(64);
+    s.db.prepare("INSERT OR IGNORE INTO sessions VALUES (?, ?, 0, ?)").run(await sha256Hex(token), s.user, Date.now() + 1e9);
+    const r = await worker.fetch(new Request("https://a/analyze", { method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ image_b64 }) }), s.env);
+    return r.json();
+  };
+  assert.equal((await run(1, '{"identified":false,"category":"object"}')).identified, false);
+  assert.equal((await run(2, "I cannot help with that")).identified, false);
+  assert.equal((await run(3, null)).ok, false);
+  assert.equal(s.used(), 0);
+  const chair = await run(4, '{"identified":true,"category":"a chair"}');
+  assert.equal(chair.identified, true);
+  assert.deepEqual(chair.allowance, { limit: 5, remaining: 4 });
+  assert.equal(s.used(), 1);
 });

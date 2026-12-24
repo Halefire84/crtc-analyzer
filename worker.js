@@ -235,6 +235,8 @@ function needsAppraisal(item) {
 
 import { LIMITS, sha256Hex, userFor, planFor, reserve, commit, release, identified, allowance } from "./quota.js";
 
+import { verifyPlay, PlayError } from "./play.js";
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
@@ -246,6 +248,22 @@ export default {
     if (url.pathname === "/register" && req.method === "POST") {
       const id = crypto.randomUUID();
       return ok({ device_token: id });
+    }
+
+    // A signed-in customer presents a Play purchase; Google decides what it is worth.
+    if (url.pathname === "/entitlements/play" && req.method === "POST") {
+      if (!env.DB) return bad(503, "accounts are unavailable");
+      const now = Date.now();
+      try {
+        const user = await userFor(env.DB, req.headers.get("authorization"), now);
+        if (!user) return bad(401, "signed_out");
+        if (!rateLimit(env, "verify:" + user, 30)) return bad(429, "too many purchase checks today");
+        const { sku, token } = await req.json().catch(() => ({}));
+        const bought = await verifyPlay(env, user, sku, token, now);
+        return ok({ ...bought, allowance: await allowance(env.DB, user, now) });
+      } catch (e) {
+        return e instanceof PlayError ? bad(e.status, e.message) : bad(503, "purchase check failed; try again");
+      }
     }
 
     if (url.pathname !== "/analyze" || req.method !== "POST") return bad(404, "not found");

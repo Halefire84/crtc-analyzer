@@ -1,0 +1,89 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, createVerify } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { verifyPlay } from "../play.js";
+import { planFor } from "../quota.js";
+
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+const SECRET = JSON.stringify({ client_email: "test@example.invalid", private_key: privateKey });
+const NOW = Date.UTC(2026, 11, 23);
+const TOKEN = "purchase-token-0001";
+
+function d1(db) {
+  return { prepare(sql) {
+    let args = [];
+    const call = (m) => { const q = db.prepare(sql); return args.length ? q[m](Object.fromEntries(args.map((v, i) => ["?" + (i + 1), v]))) : q[m](); };
+    return { bind(...a) { args = a; return this; }, async first() { return call("get") ?? null; }, async all() { return { results: call("all") }; }, async run() { return { meta: { changes: Number(call("run").changes) } }; } };
+  } };
+}
+function setup() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../migrations/001_quota.sql", import.meta.url), "utf8"));
+  const google = { sku: "appraze_pro_monthly", state: "SUBSCRIPTION_STATE_ACTIVE", expiry: "2027-01-23T00:00:00Z", voided: [], status: 200, asked: [] };
+  const fetcher = async (url, init) => {
+    google.asked.push(url);
+    if (url.endsWith("/token")) {
+      const [h, c, sig] = new URLSearchParams(init.body).get("assertion").split(".");
+      assert.ok(createVerify("RSA-SHA256").update(h + "." + c).verify(publicKey, Buffer.from(sig, "base64url")), "signature");
+      return Response.json({ access_token: "at" });
+    }
+    if (url.includes("voidedpurchases")) return Response.json({ voidedPurchases: google.voided.map((purchaseToken) => ({ purchaseToken })) });
+    return Response.json({ subscriptionState: google.state, lineItems: [{ productId: google.sku, expiryTime: google.expiry }] }, { status: google.status });
+  };
+  const env = { DB: d1(db), PLAY_SERVICE_ACCOUNT: SECRET };
+  const verify = (user = "u", sku = "appraze_pro_monthly", token = TOKEN) => verifyPlay(env, user, sku, token, NOW, fetcher);
+  return { env, google, verify, plan: (user = "u") => planFor(env.DB, user, NOW) };
+}
+const refused = (status) => (e) => e.status === status;
+
+test("an active subscription grants the plan Google names, and restoring repeats it", async () => {
+  const s = setup();
+  assert.equal((await s.verify()).plan, "pro");
+  assert.equal((await s.verify()).plan, "pro");
+  assert.equal(await s.plan(), "pro");
+});
+test("a client cannot claim a bigger plan than it bought", async () => {
+  const s = setup();
+  await assert.rejects(s.verify("u", "appraze_business_monthly"), refused(402));
+  assert.equal(await s.plan(), "free");
+});
+test("cancelled keeps access; on hold, pending and expired do not", async () => {
+  const s = setup();
+  s.google.state = "SUBSCRIPTION_STATE_CANCELED";
+  assert.equal((await s.verify()).plan, "pro");
+  for (const state of ["SUBSCRIPTION_STATE_ON_HOLD", "SUBSCRIPTION_STATE_PENDING", "SUBSCRIPTION_STATE_EXPIRED"]) {
+    s.google.state = state;
+    await assert.rejects(s.verify(), refused(402));
+    assert.equal(await s.plan(), "free", state);
+  }
+});
+test("a refund ends the entitlement at the next check", async () => {
+  const s = setup();
+  await s.verify();
+  s.google.voided = [TOKEN];
+  await assert.rejects(s.verify(), refused(402));
+  assert.equal(await s.plan(), "free");
+});
+test("an outage keeps what was already verified", async () => {
+  const s = setup();
+  await s.verify();
+  s.google.status = 500;
+  await assert.rejects(s.verify(), refused(503));
+  assert.equal(await s.plan(), "pro");
+});
+test("one purchase serves one account", async () => {
+  const s = setup();
+  await s.verify("first");
+  await assert.rejects(s.verify("second"), refused(409));
+  assert.equal(await s.plan("second"), "free");
+});
+test("bad input and missing configuration never reach Google", async () => {
+  const s = setup();
+  await assert.rejects(s.verify("u", "appraze_pro_monthly", "../../other?x=1"), refused(400));
+  await assert.rejects(s.verify("u", "toString"), refused(400));
+  delete s.env.PLAY_SERVICE_ACCOUNT;
+  await assert.rejects(s.verify(), refused(503));
+  assert.equal(s.google.asked.length, 0);
+});

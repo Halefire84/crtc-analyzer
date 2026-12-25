@@ -24,21 +24,48 @@ const LABEL =
 
 // ---------- prompts ----------
 
+// No example item here: the model copied the old one ("mid-century teak sideboard") for blank photos.
 const SYSTEM = `You are an identification engine for resellers. Look at the photo and return ONE JSON
 object. You are NOT allowed to output any price, value, worth, cost, dollar amount, or estimate.
-Identify only. Fields:
+Describe only what is visible in this photo. Never fill in details you cannot see. Fields, in this order:
 {
-  "category": "short noun phrase, e.g. 'mid-century teak sideboard'",
+  "seen": "what the photo shows, in a few words; write nothing if it is blank, one flat color, too dark or too blurry",
+  "category": "short noun phrase naming the main item in 'seen', or not_an_item",
   "attribution_guess": "maker/brand/pattern guess or empty string; prefix with 'uncertain:' if unsure",
-  "material": ["list of visible materials, e.g. teak, brass, stoneware; empty list if unsure"],
-  "condition": "one of: excellent|good|fair|poor|unknown; plus a short note in 'condition_note'",
-  "condition_note": "what you see: scratches, wear, repairs, missing pieces, label/stamp visible, etc.",
+  "material": ["materials you can see; empty list if unsure"],
+  "condition": "one of: excellent|good|fair|poor|unknown",
+  "condition_note": "only wear, damage, labels or stamps you can see; otherwise empty string",
   "confidence": "number 0..1, how sure the identification is",
-  "next_shots": ["up to 3 specific photos that would improve identification, e.g. 'underside for maker mark'"],
+  "next_shots": ["up to 3 specific photos that would improve identification"],
   "notes": "one sentence, no prices, no valuation"
 }
-If the photo is not a resellable item, set category="not_an_item" and confidence accordingly.
+If there is nothing to identify, or the photo is not of an item someone could resell, set category="not_an_item". A person is not an item.
 Return JSON only. No prose. No price. No markdown.`;
+
+// ---------- nothing to identify ----------
+
+/** True when the model says it saw nothing. The app then shows "not identified" and takes no check from the customer. */
+export function sawNothing(parsed) {
+  const seen = String(parsed.seen ?? "").trim().toLowerCase();
+  return parsed.seen !== undefined && /^(|nothing( .*)?|none|n\/?a|blank|empty|(a |an )?(blank|empty|plain|solid|flat|uniform|gray|grey|black|white|dark|blurry|blurred)( (gray|grey|black|white|colored|dark))? (photo|image|background|color|colour|screen|surface|square|rectangle))\.?$/.test(seen);
+}
+
+/**
+ * True for a JPEG with almost no detail: one flat color, a covered lens, a black frame. The app always sends JPEG at
+ * quality 85. Flat pictures measure 0.007 to 0.016 bytes per pixel, a small item on plain white 0.026. Anything unclear goes to the model.
+ */
+export function flatPicture(b) {
+  if (b[0] !== 0xff || b[1] !== 0xd8) return false;
+  for (let i = 2; i + 9 < b.length && b[i] === 0xff; i += 2 + (b[i + 2] << 8) + b[i + 3]) {
+    if (b[i + 1] >= 0xc0 && b[i + 1] <= 0xc2) {
+      const pixels = ((b[i + 5] << 8) + b[i + 6]) * ((b[i + 7] << 8) + b[i + 8]);
+      return pixels >= 40000 && b.length / pixels < 0.018;
+    }
+  }
+  return false;
+}
+
+const NOTHING = { category: "not_an_item", attribution_guess: "", material: [], condition: "unknown", condition_note: "", confidence: 0, next_shots: ["the whole item in good light"], notes: "No item could be seen in this photo." };
 
 // ---------- utilities ----------
 
@@ -232,7 +259,8 @@ export default {
     if (!rateLimit(env, String(device))) return bad(429, "daily scan limit reached");
 
     let raw;
-    try {
+    const flat = flatPicture(bytes);
+    if (!flat) try {
       raw = await env.AI.run(env.ANALYZER_MODEL || MODEL, {
         image: [...bytes],
         prompt: SYSTEM,
@@ -244,7 +272,7 @@ export default {
 
     const model_text = raw?.response ?? raw?.choices?.[0]?.message?.content ?? raw?.description ?? raw?.result ?? "";
     const parsed = extractJson(typeof model_text === "string" ? model_text : JSON.stringify(model_text)) || {};
-    const item = {
+    const item = flat || sawNothing(parsed) ? { ...NOTHING } : {
       category: String(parsed.category || "").slice(0, 120),
       attribution_guess: String(parsed.attribution_guess || "").slice(0, 120),
       material: Array.isArray(parsed.material) ? parsed.material.map((m) => String(m).slice(0, 40)).slice(0, 8) : [],

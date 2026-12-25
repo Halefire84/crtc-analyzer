@@ -267,7 +267,8 @@ export default {
         max_tokens: 700,
       });
     } catch (e) {
-      return bad(502, `model error: ${String(e).slice(0, 200)}`);
+      console.error(e);
+      return bad(502, "The photo check is not available right now. No check was used. Please try again later.");
     }
 
     const model_text = raw?.response ?? raw?.choices?.[0]?.message?.content ?? raw?.description ?? raw?.result ?? "";
@@ -282,6 +283,8 @@ export default {
       next_shots: Array.isArray(parsed.next_shots) ? parsed.next_shots.map((n) => String(n).slice(0, 120)).slice(0, 3) : [],
       notes: String(parsed.notes || "").slice(0, 300),
     };
+    // expose empty category to the app when nothing was identified; internal checks still compare with "not_an_item"
+    if (item.category === "not_an_item") item.category = "";
     // safety net: nothing price-like survives
     const safeItem = stripPrices(item);
 

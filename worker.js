@@ -255,7 +255,7 @@ export default {
     if (bytes.length > MAX_IMAGE_BYTES) return bad(413, "image too large");
     if (bytes.length < 256) return bad(400, "image too small");
 
-    const device = body.device_id || req.headers.get("x-device-id") || req.headers.get("cf-connecting-ip") || "anon";
+    const device = req.headers.get("cf-connecting-ip") || "anon"; // rate key = connecting IP only; body/header ids are client-controlled and must not reset the limit
     if (!rateLimit(env, String(device))) return bad(429, "daily scan limit reached");
 
     let raw;

@@ -1,3 +1,15 @@
 .wrangler/
 node_modules/
 .dev.vars
+# Secrets / env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+# Local / build
+__pycache__/
+*.pyc
+.DS_Store

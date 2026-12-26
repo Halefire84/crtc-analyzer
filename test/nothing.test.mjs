@@ -15,7 +15,7 @@ const ask = async (reply, photo = jpeg(640, 480, 40000)) => {
 test("nothing seen is not an item", async () => {
   for (const seen of ["", "nothing", "a blank photo", "solid gray background", "Blank."]) {
     const { item } = await ask({ seen, category: "teak sideboard", confidence: 0.8 });
-    assert.equal(item.category, "not_an_item", seen);
+    assert.equal(item.category, "", seen);
     assert.equal(item.confidence, 0);
   }
 });
@@ -27,7 +27,7 @@ test("real items pass through", async () => {
 
 test("a flat picture is answered without asking the model", async () => {
   const r = await ask({ seen: "beads", category: "beads", confidence: 0.9 }, jpeg(640, 480, 2000));
-  assert.equal(r.item.category, "not_an_item");
+  assert.equal(r.item.category, "");
   assert.equal(r.result.kind, "identification_only");
   assert.equal(r.calls, 0);
 });
@@ -45,4 +45,14 @@ test("a reply without the new field still works", () => assert.equal(sawNothing(
 test("the instructions hold no example item to copy", () => {
   const prompt = readFileSync(new URL("../worker.js", import.meta.url), "utf8").split("const SYSTEM = `")[1].split("`;")[0];
   assert.doesNotMatch(prompt, /teak|sideboard|e\.g\./);
+});
+
+test("AI run errors return 502 with a user message", async () => {
+  const req = new Request("https://x/analyze", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ image_b64: jpeg(640, 480, 40000).toString("base64") }) });
+  const env = { AI: { run: async () => { throw new Error("simulated AI failure"); } }, ANALYZER_DAILY_LIMIT: "99" };
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 502);
+  const j = await res.json();
+  assert.equal(j.ok, false);
+  assert.equal(j.error, "The photo check is not available right now. No check was used. Please try again later.");
 });

@@ -142,6 +142,19 @@ function rateLimit(env, key, limit = DAILY_PER_DEVICE) {
   return true;
 }
 
+// give the check back when the model fails, so "No check was used" is true
+function refund(key) {
+  const b = buckets.get(key);
+  if (b && b.count > 0) b.count -= 1;
+}
+
+const MODEL_WAIT_MS = 45000;
+function withTimeout(work, ms) {
+  let timer;
+  const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("model timeout")), ms); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 // ---------- eBay Browse comps (optional; requires credentials) ----------
 
 async function ebayToken(env) {
@@ -256,18 +269,20 @@ export default {
     if (bytes.length < 256) return bad(400, "image too small");
 
     const device = req.headers.get("cf-connecting-ip") || "anon"; // rate key = connecting IP only; body/header ids are client-controlled and must not reset the limit
-    if (!rateLimit(env, String(device))) return bad(429, "daily scan limit reached");
+    if (!rateLimit(env, String(device))) return bad(429, "You have used today's photo checks. They come back tomorrow. You can still type in an item yourself.");
 
     let raw;
     const flat = flatPicture(bytes);
     if (!flat) try {
-      raw = await env.AI.run(env.ANALYZER_MODEL || MODEL, {
+      raw = await withTimeout(env.AI.run(env.ANALYZER_MODEL || MODEL, {
         image: [...bytes],
         prompt: SYSTEM,
         max_tokens: 700,
-      });
+      }), Number(env.ANALYZER_WAIT_MS || MODEL_WAIT_MS));
     } catch (e) {
       console.error(e);
+      refund(String(device));
+      if (e?.message === "model timeout") return bad(504, "The photo check took too long. No check was used. Please try again.");
       return bad(502, "The photo check is not available right now. No check was used. Please try again later.");
     }
 

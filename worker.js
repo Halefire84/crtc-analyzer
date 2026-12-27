@@ -234,6 +234,33 @@ function needsAppraisal(item) {
   return HIGH_VALUE_HINTS.test(text) || clampConfidence(item.confidence) < 0.35;
 }
 
+// ---------- a person reports a wrong or offensive answer (Google Play AI-generated content policy) ----------
+
+const REPORT_REASONS = ["wrong", "offensive", "other"];
+const REPORT_DAYS = 180, REPORTS_PER_DAY = 10;
+const reportCounts = new Map();
+
+/** Keeps what the AI said and why it was reported. Never the photo, the IP address or anything about the person. */
+async function saveReport(req, env) {
+  if (!env.REPORTS) return bad(503, "Reports cannot be saved right now.");
+  const text = await req.text();
+  if (text.length > 4000) return bad(413, "report too large");
+  let b;
+  try { b = JSON.parse(text); } catch { return bad(400, "JSON body required"); }
+  if (!b || !REPORT_REASONS.includes(b.reason)) return bad(400, "reason must be wrong, offensive or other");
+  const day = new Date().toISOString().slice(0, 10), key = `${day}|${req.headers.get("cf-connecting-ip") || "anon"}`;
+  for (const k of reportCounts.keys()) if (!k.startsWith(day)) reportCounts.delete(k);   // only in memory, only for today
+  const n = (reportCounts.get(key) || 0) + 1;
+  if (n > REPORTS_PER_DAY) return bad(429, "Too many reports today. Please try again tomorrow.");
+  const cut = (v) => String(v ?? "").slice(0, 200);
+  const report = { at: new Date().toISOString(), reason: b.reason, category: cut(b.category), guess: cut(b.guess), notes: cut(b.notes), app: cut(b.app).slice(0, 20) };
+  try {
+    await env.REPORTS.put(`${b.reason}:${report.at}:${crypto.randomUUID()}`, JSON.stringify(report), { expirationTtl: REPORT_DAYS * 86400 });
+  } catch (e) { console.error(e); return bad(503, "Reports cannot be saved right now."); }
+  reportCounts.set(key, n);
+  return ok({ saved: true });
+}
+
 // ---------- main ----------
 
 export default {
@@ -248,6 +275,8 @@ export default {
       const id = crypto.randomUUID();
       return ok({ device_token: id });
     }
+
+    if (url.pathname === "/report" && req.method === "POST") return saveReport(req, env);
 
     if (url.pathname !== "/analyze" || req.method !== "POST") return bad(404, "not found");
 

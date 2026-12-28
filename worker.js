@@ -127,7 +127,7 @@ function clampConfidence(v) {
 // ---------- rate limiting (in-memory per isolate; replace with KV for durability) ----------
 
 const buckets = new Map(); // key -> { day, count }
-const DAILY_PER_DEVICE = Number(globalThis.process?.env?.ANALYZER_DAILY_LIMIT || 20);
+const DAILY_PER_DEVICE = Number(globalThis.process?.env?.ANALYZER_DAILY_LIMIT || 50);
 
 function rateLimit(env, key, limit = DAILY_PER_DEVICE) {
   const cap = Number(env.ANALYZER_DAILY_LIMIT || limit);

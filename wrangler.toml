@@ -4,3 +4,8 @@ compatibility_date = "2026-10-03"
 
 [ai]
 binding = "AI"
+
+# Reports about wrong or offensive AI answers. Each one expires after 180 days.
+[[kv_namespaces]]
+binding = "REPORTS"
+id = "22b027bc2dfc43eaad991bd2e4e71189"
